@@ -311,7 +311,7 @@ avoid_comment·what_was_done·p1_reason 에 적혀 있다(2026-12-09 지시: 정
 영상·이미지로 다시 풀지 않는다. 세 곳 어디에도 정답이 없을 때만 정답이 필요한 칸을 user 로 남긴다(팔로우·좋아요 같은 일은 한다).
 
 [댓글 -- 아주 중요]
-- 30대 여성 직장인이 폰으로 쓰는 말투. 이벤트 질문에 맞는 내용(퀴즈면 정답 포함)에 본인 일상 한 토막.
+- 말투: {voice} 이벤트 질문에 맞는 내용(퀴즈면 정답 포함)에 본인 일상 한 토막.
 - 길이는 태그를 빼고 45~90자. 이벤트마다 길이를 다르게 한다. 끝은 '!' 나 '~요' 처럼 자연스럽게, 'ㅎㅎ' 로 맺지 않는다. 이모지는 0~1개.
 - 이벤트의 avoid_comment 는 다른 사람이 같은 게시물에 단 글이다. 소재·첫머리·문장 구조·맺음 어느 것도 비슷하게 쓰지 않는다.
 - 게시물의 다른 댓글을 베끼지 않는다. 조건(해시태그·필수 문구)은 지킨다.
@@ -345,6 +345,35 @@ def check_block(today: str, browser: str, instagram: str) -> str:
         done = False
     return (CHECK_SHORT if done else CHECK_FULL).format(browser=browser, instagram=instagram, brand=BRAND, label=LABEL)
 
+# 2026-12-23 지시: 댓글 말투를 .env 의 성별·나이·직업으로 자동으로 정한다(설치 때 고르지 않음). 같은 나이·성별이라도
+# 사람마다 다르게 쓰도록 이름·번호로 정해지는 버릇 하나를 더한다(날마다 바뀌지 않음). .env 에 COMMENT_STYLE 이 있으면 그것을 쓴다.
+VOICE_TRAITS = ("문장을 짧게 끊어 담백하게 쓰는 편", "공감하는 말로 시작해 차분하게 쓰는 편", "밝은 느낌으로 느낌표를 가끔 쓰는 편",
+                "시간·장소 같은 생활 속 구체적인 얘기를 넣는 편", "질문에 바로 답하고 바람 한마디로 끝내는 편",
+                "가족이나 동료 얘기를 곁들이는 편", "존댓말로 또박또박 쓰는 편", "편하게 말하듯 쓰는 편")
+
+
+def _age(p: dict):
+    b = re.sub(r"\D", "", p.get("BIRTH", ""))
+    if len(b) != 8:
+        return None
+    t = date.today()
+    return t.year - int(b[:4]) - ((t.month, t.day) < (int(b[4:6]), int(b[6:])))
+
+
+def _voice(p: dict) -> str:
+    if (p.get("COMMENT_STYLE") or "").strip():
+        return p["COMMENT_STYLE"].strip()
+    g = (p.get("GENDER") or "").strip().lower()
+    sex = "여성" if g[:1] in ("여", "f", "w") else "남성" if g[:1] in ("남", "m") else ""
+    age = _age(p)
+    band = f"{age // 10 * 10}대" if age else ""
+    who = " ".join(x for x in (band, sex, (p.get("JOB") or "").strip()) if x) or "평범한 직장인"
+    import hashlib
+    seed = int(hashlib.sha256((p.get("NAME", "") + re.sub(r"\D", "", p.get("PHONE", ""))).encode()).hexdigest(), 16)
+    tone = " 남성적인 표현은 쓰지 않는다." if sex == "여성" else " 애교 섞인 여성적인 표현은 쓰지 않는다." if sex == "남성" else ""
+    return f"{who} 본인이 폰으로 쓰는 말투({VOICE_TRAITS[seed % len(VOICE_TRAITS)]}).{tone}"
+
+
 def _about(p: dict) -> str:
     age = ""
     b = re.sub(r"\D", "", p.get("BIRTH", ""))
@@ -364,7 +393,7 @@ def write_profile(p: dict) -> Path:
             "인스타": p.get("INSTAGRAM", ""), "유튜브": p.get("YOUTUBE", ""),
             "휴대폰": phone, "생년월일": b, "출생연도": b[:4], "인스타_아이디": p.get("INSTAGRAM", ""),
             "나이": _about(p).split(",")[0] if len(b) == 8 else "", "사는 곳": p.get("HOME_AREA", ""),
-            "말투": "직장 다니는 여성의 자연스러운 말투(남성적인 표현 없이)"}
+            "말투": _voice(p)}
     path = P2 / "profile.json"
     _write_json(path, prof)
     acc = _read_json(nf.ACCOUNTS, {})
@@ -734,7 +763,7 @@ def join(rows: list[dict], today: str, results: list[dict] | None = None) -> lis
             for attempt, wait in enumerate((60, 180, 0)):
                 got = run_claude(PROMPT.format(
                     who=WHO, today=today, check=check_block(today, browser, p["INSTAGRAM"]), thrift=aj.BROWSER_THRIFT,
-                    instagram=p["INSTAGRAM"], youtube=p.get("YOUTUBE", ""), about=_about(p),
+                    instagram=p["INSTAGRAM"], youtube=p.get("YOUTUBE", ""), about=_about(p), voice=_voice(p),
                     profile=profile, follow_left=FOLLOWS_PER_HOUR - len(follows), tag=("@" + tag) if tag else "(없음)",
                     upload_js=aj.UPLOAD_JS, events=json.dumps(part, ensure_ascii=False, indent=1)))
                 if not got.get("no_browser") or not wait:
