@@ -704,14 +704,19 @@ def mine_done(today: str) -> bool:
 
 
 def wait_for_mine(today: str) -> bool:
+    """2026-12-23 지시: 명의1 완료 확인은 11:00 부터 30분마다 (전에는 시작하자마자 10분마다)."""
+    start = datetime.now().replace(hour=11, minute=0, second=0, microsecond=0)
+    if datetime.now() < start and not (mine_done(today) and not mine_running()):
+        log(f"명의1 완료 확인은 {start:%H:%M} 부터 -- 그때까지 기다립니다")
+        time.sleep((start - datetime.now()).total_seconds())
     until = time.time() + WAIT_MINE_HOURS * 3600
     while True:
         if mine_done(today) and not mine_running():
             return True
         if time.time() >= until:
             return False
-        log("내 실행이 아직 안 끝남 -- 10분 뒤 다시 봅니다")
-        time.sleep(600)
+        log("내 실행이 아직 안 끝남 -- 30분 뒤 다시 봅니다")
+        time.sleep(1800)
 
 
 HIST_KEYS = ("title", "status", "did", "reason", "comment", "links", "captures", "form_only", "form_sent")
