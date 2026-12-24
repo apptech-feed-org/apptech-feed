@@ -986,6 +986,74 @@ def claim_shots(job: dict) -> list[str]:
     return out
 
 
+def naver_claim(url: str, title: str, hits: list[str]) -> dict:
+    """당첨 네이버폼을 이 명의 쿠키·브라우저로 낸다. 결과(제출 화면)는 naver_form.claim 이 텔레그램으로 보낸다."""
+    proofs = claim_shots({"form": url, "title": title, "hits": hits})
+    nf._claim_captures = lambda *a, **k: []   # 사본의 캡처는 명의1 크롬 기준이라 쓰지 않는다(위에서 이 PC 브라우저로 찍음)
+    try:
+        return nf.claim(url, f"[{WHO}] {title}", hits, wait_hours=0.05, notify=True, proofs=proofs)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "reason": repr(exc)}
+
+
+def submit_form(kind: str, url: str, title: str, hits: list[str]) -> tuple[bool, str]:
+    """당첨 폼(구글·네이버)을 이 명의 정보로 낸다. (냈는가, 넣은 칸 또는 못 낸 이유) -- DM 당첨과 판매 키트가 쓴다(2026-12-24)."""
+    import claim_form
+    import dm_check
+    if os.environ.get("APPTECH_CLAIM_SUBMIT", "1") == "0":
+        return False, "자동 제출 꺼짐"
+    p = person()
+    if kind == "naver":
+        # 이 PC 의 naver_form.py 는 옛 사본이라 '주민등록번호'·'계좌번호' 를 휴대폰 칸으로 본다 -- 여기서 막는다
+        old = nf._key_for
+        nf._key_for = lambda t: None if dm_check.SENSITIVE.search(t or "") else old(t)
+        try:
+            asks = nf.form_asks([url]).get(url) or []
+        except Exception as exc:  # noqa: BLE001
+            return False, f"폼을 읽지 못함 {exc!r}"[:150]
+        if any(dm_check.SENSITIVE.search(a) for a in asks):
+            return False, "주민번호·계좌 같은 민감한 정보를 묻는 폼"
+        res = naver_claim(url, title, hits)
+        return res.get("status") == "done", str(res.get("reason") or "")[:200]
+    ig, yt = [[v] if (v := p.get(k, "").strip().lstrip("@")) else [] for k in ("INSTAGRAM", "YOUTUBE")]
+    prof = _read_json(write_profile(p), {})
+    b = prof.get("생년월일_8자리") or ""
+    prof.update({"유튜브": yt, "생년월일_구분": f"{b[:4]}-{b[4:6]}-{b[6:]}" if len(b) == 8 else ""})
+    return dm_check.google_claim(claim_form, url, prof, {"instagram": ig, "youtube": yt}, hits)
+
+
+def check_dm(today: date) -> bool:
+    """이 명의 브라우저로 인스타 DM 당첨을 확인한다(하루 한 번)."""
+    kit = str(FEED_REPO / "person_kit")   # dm_check·claim_form·기관 계정 목록은 공개 리포 사본을 바로 쓴다(git pull 로 늘 새 판)
+    if kit not in sys.path:
+        sys.path.append(kit)
+    import dm_check
+    state, p = P2 / "dm_checked.json", person()
+    if not dm_check.due(state, today):
+        return True
+    if user_busy_fullscreen():
+        return False
+    events = _read_json(P2 / "events.json", [])
+    browser = (P2 / "browser_id.txt").read_text(encoding="utf-8").strip()
+    pin = (f"맨 처음 select_browser 를 deviceId {browser} 로 부른다(ToolSearch 로 불러온다). 실패하면 "
+           '{"no_browser": true} 만 답한다. 다른 브라우저로 바꾸지 않는다.\n')
+    started = not browser_running() and start_browser()
+
+    def ask(prompt: str) -> dict:
+        got = run_claude(pin + prompt)
+        if got.get("no_browser"):   # 막 켠 브라우저는 확장이 늦게 붙는다
+            time.sleep(60)
+            got = run_claude(pin + prompt)
+        return got
+    try:
+        return dm_check.check(who=WHO, instagram=p["INSTAGRAM"], today=today, state=state, events=events,
+                              handles=dm_check.org_handles(_read_json(FEED_REPO / "person_kit" / "org_accounts.json", {}), events),
+                              ask=ask, submit=submit_form, send=send, log=log)
+    finally:
+        if started:
+            close_browser()
+
+
 def do_claims(today: date) -> int:
     """받은 당첨 폼을 낸다. 낸 건수. 결과(제출 화면)는 naver_form.claim 이 텔레그램으로 보낸다."""
     jobs = pending_claims(today)
@@ -1114,6 +1182,10 @@ def main() -> int:
         log("다른 명의 실행이 끝나지 않아 이번은 그만둡니다")
         return 0
     today = date.today()   # 기다리는 동안 날이 바뀔 수 있다
+    try:   # 2026-12-24 지시: DM 당첨도 하루 한 번 확인한다
+        check_dm(today)
+    except Exception as exc:  # noqa: BLE001
+        log(f"DM 확인 실패: {exc!r}")
     if not args.now and not wait_for_mine(today.isoformat()):
         send(f"👤 {WHO}: 내 실행이 끝나지 않아 오늘은 쉽니다.")
         return 0
