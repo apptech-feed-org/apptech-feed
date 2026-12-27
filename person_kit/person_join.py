@@ -217,6 +217,29 @@ def _kakao(e: dict) -> bool:
     return bool(re.search(r"kko\.to|kakao|카카오폼", json.dumps(e, ensure_ascii=False)))
 
 
+def _post_ids(text: str) -> set[str]:
+    return set(re.findall(r"instagram\.com/(?:[\w.]+/)?(?:p|reel|reels|tv)/([\w-]{8,})", text)) | set(re.findall(r"(?:youtu\.be/|[?&]v=)([\w-]{11})", text))
+
+
+def _form_ids(links) -> set[str]:
+    urls = [str(l.get("url") if isinstance(l, dict) else l) for l in links or []]
+    return {u.split("?")[0].rstrip("/") for u in urls if re.search(r"naver\.me/|form\.naver\.com/|m\.site\.naver\.com/|forms\.gle/|docs\.google\.com/forms/", u)}
+
+
+def already_done(row: dict, history: dict) -> str:
+    """같은 이벤트를 다른 주소로 이미 끝냈으면 그 제목. 2026-12-27: 블로그·홈페이지 주소로 끝낸 이벤트 2건이 다음 날
+    인스타 주소로 다시 올라왔다. 게시물 번호나 응모 폼 주소가 같을 때만 같은 것으로 본다."""
+    ids, forms = _post_ids(str(row.get("url"))), _form_ids(row.get("links"))
+    for rows in history.values():
+        for url, h in rows.items():
+            if h.get("status") != "done" or url == row.get("url"):
+                continue
+            did = str(h.get("did") or "")
+            if ids & _post_ids(f"{url} {did}") or any(i in did for i in ids) or forms & _form_ids(h.get("links")):
+                return str(h.get("title") or url)
+    return ""
+
+
 def build_list(today: date) -> list[dict]:
     """공개 리포(apptech-feed)의 오늘 자동 참여 내역 중 이 명의가 아직 안 했고 마감이 안 지난 것 (2026-12-21 지시).
     비공개 hyeok 리포는 더 읽지 않는다. 건수 한도 없음."""
@@ -233,6 +256,10 @@ def build_list(today: date) -> list[dict]:
         if e["url"] in done or (deadline and deadline < day) or _kakao(e):   # 명의3·4 도 카카오 로그인을 못 한다
             continue
         out.append(row)
+    hist = _read_json(HISTORY, {}) or {}
+    for r in [r for r in out if already_done(r, hist)]:
+        log(f"이미 참여한 이벤트라 뺌: {str(r.get('title'))[:40]} (= {already_done(r, hist)[:40]})")
+        out.remove(r)
     out.sort(key=lambda r: str(r.get("deadline") or "9999"))   # 마감이 급한 것부터
     _write_json(LIST_FILE, out)
     return out
@@ -301,6 +328,8 @@ PROMPT = """너는 {who} 의 계정으로 이벤트에 참여한다. 본인과 �
 - 네이버 블로그(blog.naver.com)는 확장이 막으니 열지 않는다. 이벤트에 blog_text(미리 읽은 블로그 본문)가 있으면 그것으로 참여 방법을 파악한다.
   블로그 이웃추가·댓글·공감이 필요하면 결과에 "blog_action": {{"url": "블로그 글 주소", "comment": "남길 댓글(규칙대로, 퀴즈면 정답 포함)", "neighbor": true|false, "like": true|false}}
   를 넣고 status 는 user 로 둔다(프로그램이 대신 하고 인증샷도 찍는다). 블로그가 필요 없으면 blog_action 은 null.
+- 이벤트에 naver_form_asks(그 네이버폼의 필수 칸)가 있으면 '[사진]' 칸마다 그 칸이 요구하는 화면을 하나씩 빠짐없이 찍어 captures 에 칸 순서대로 넣는다.
+  댓글 인증 칸은 내 아이디와 방금 단 댓글이 화면에 보여야 한다. 안 보이면 게시물을 새로 열어 댓글 목록에서 내 댓글을 찾아 보이게 한 뒤 찍는다.
 - 네이버폼은 열지 않는다. 네이버폼은 네가 끝낸 뒤 프로그램이 대신 낸다. 팔로우·좋아요·댓글을 하고, 폼이 요구하는
   인증샷(계정과 팔로잉·좋아요·댓글이 보이게, 전체 해상도, save_to_disk)을 captures 에 넣고 status 는 user.
   links 에 폼 주소(게시물·프로필 링크·영상 설명란의 naver.me, form.naver.com, m.site.naver.com)를 반드시 찾아 적는다.
@@ -404,6 +433,29 @@ def write_profile(p: dict) -> Path:
     return path
 
 
+def complete_answer(result) -> bool:
+    """claude 답 전체가 온전한 JSON 객체인지. 한도·API 오류 문구, 중간에 잘린 답은 False."""
+    text = str(result or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json").strip()
+    try:
+        ans = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(ans, dict) and bool(ans) and "error" not in ans and ans.get("type") != "error"
+
+
+def really_failed(proc, doc: dict) -> bool:
+    """claude 실행이 정말 실패했는지. 2026-12-27 명의3: 3건을 참여하고 온전한 답을 냈는데 오류 상태로 끝나(원인 미확인)
+    결과를 버리고 남은 10건까지 멈췄다. JSON 답이 온전하면 실패로 보지 않고, 원인을 볼 수 있게 종료 코드·stderr 를 남긴다."""
+    if proc.returncode == 0 and not doc.get("is_error"):
+        return False
+    good = complete_answer(doc.get("result"))
+    log(f"claude 비정상 종료 코드={proc.returncode} is_error={doc.get('is_error')} subtype={doc.get('subtype')} "
+                        f"답={'온전함 -> 그대로 사용' if good else '없음'} stderr={str(proc.stderr or '').strip()[-300:]!r}")
+    return not good
+
+
 def run_claude(prompt: str) -> dict:
     # 2026-12-15: 14:09 에 claude 자동 업데이트가 실행 파일(npm shim)을 바꾸는 사이 which 가 비어 묶음이 멈출 뻔했다 -- 잠시 기다려 다시 찾는다
     exe = shutil.which("claude")
@@ -427,7 +479,7 @@ def run_claude(prompt: str) -> dict:
         return {"error": "시간 초과"}
     except json.JSONDecodeError:
         return {"error": (proc.stderr or proc.stdout)[:200]}
-    if proc.returncode != 0 or doc.get("is_error"):
+    if really_failed(proc, doc):
         return {"error": str(doc.get("result"))[:200]}
     log(f"claude turns={doc.get('num_turns')}{at.usage_note(doc)}")
     m = re.search(r"\{.*\}", str(doc.get("result") or ""), re.S)
@@ -764,6 +816,15 @@ def join(rows: list[dict], today: str, results: list[dict] | None = None) -> lis
                         if any(u in texts for u in _urls(e)) else e for e in part]
             except Exception as exc:  # noqa: BLE001 -- 못 읽어도 참여는 한다
                 log(f"블로그 본문 미리 읽기 실패: {exc}")
+            try:   # 2026-12-27: 폼이 댓글 캡처를 요구하는 줄 모르고 다른 화면을 찍어 제출이 막혔다 -- 필수 칸을 미리 읽어 알려 준다(명의1 과 같은 방식)
+                def _forms(e):
+                    urls = [str(l.get("url", "")) for l in e.get("links") or [] if isinstance(l, dict)] + [str(e.get("dm_link") or "")]
+                    return [u for u in dict.fromkeys(urls) if nf.FORM_RE.search(u)]
+                asks = nf.form_asks(sorted({u for e in part for u in _forms(e)}))
+                part = [{**e, "naver_form_asks": [t for u in _forms(e) for t in asks.get(u, [])]}
+                        if any(u in asks for u in _forms(e)) else e for e in part]
+            except Exception as exc:  # noqa: BLE001 -- 못 읽어도 참여는 한다
+                log(f"네이버폼 필수 칸 미리 읽기 실패: {exc}")
             # 2026-12-16: 꺼져 있던 브라우저를 켠 지 30초 안에는 확장이 아직 안 붙어 '미연결'로 하루를 건너뛰었다 -- 더 기다려 다시 한다
             for attempt, wait in enumerate((60, 180, 0)):
                 got = run_claude(PROMPT.format(
